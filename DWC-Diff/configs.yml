@@ -1,0 +1,174 @@
+data:
+    channels: 3
+    num_workers: 4
+    # Fact
+#    train_data_dir: '/home/vision/users/cgh/denoising/unet13/image2'
+#    test_data_dir: '/home/vision/users/cgh/denoising/unet13/image2'
+    train_data_dir: '/home/vision/users/cgh/denoising/diffusion_wave/diffusion_wave/Infact'
+    test_data_dir: '/home/vision/users/cgh/denoising/diffusion_wave/diffusion_wave/Infact'
+    #FLIR
+#    train_data_dir: "/home/vision/users/cgh/denoising/Wavestore1/data500/train/"  # path to directory of train data
+#    test_data_dir: '/home/vision/users/cgh/denoising/Wavestore1/data/val/'  # path to directory of test data (used as validation set)
+#    val_data_dir: '/home/vision/users/cgh/denoising/Wavestore1/data/val/'  # 可选：独立的验证集路径（如果不需要，验证时会使用test_data_dir）
+    #BPD
+#    train_data_dir: "/home/vision/users/cgh/denoising/diffusion_wave/diffusion_wave/data/BPD/train"
+#    test_data_dir: "/home/vision/users/cgh/denoising/diffusion_wave/diffusion_wave/data/BPD/test"
+#    val_data_dir: "/home/vision/users/cgh/denoising/diffusion_wave/diffusion_wave/data/BPD/val"
+    #DV
+#    train_data_dir: "/home/vision/users/cgh/denoising/diffusion_wave/diffusion_wave/data/DV/train"
+#    test_data_dir: "/home/vision/users/cgh/denoising/diffusion_wave/diffusion_wave/data/DV/test"
+#    val_data_dir: "/home/vision/users/cgh/denoising/diffusion_wave/diffusion_wave/data/DV/val"
+    #IRE
+#    train_data_dir: "/home/vision/users/cgh/denoising/diffusion_wave/diffusion_wave/data/IRE/train"
+#    test_data_dir: "/home/vision/users/cgh/denoising/diffusion_wave/diffusion_wave/data/IRE/test"
+#    val_data_dir: "/home/vision/users/cgh/denoising/diffusion_wave/diffusion_wave/data/IRE/val"
+    test_save_dir: './result/'   # path to directory of saving restored data
+    val_save_dir: './validation/'  # path to directory of saving validation results
+    grid_r: 16
+    conditional: True
+
+# 使用latent空间（类似Stable Diffusion）
+use_latent: True
+
+# =========================================================
+# Conditioning: forward wavelet high-frequency (HF) features
+# - 方案一：把小波HF作为显式条件，从前往后贯穿 diffusion + refiner
+# - 与 sampling-time 的 wavelet guidance（后向投影）互补，形成对称/循环结构
+# =========================================================
+conditioning:
+    enable_wavelet_hf: True #True
+    # HF幅度缩放（对 latent / pixel HF 都生效）；1.0=原幅度
+    hf_scale: 1.0
+    # 是否把 HF 注入到 stage-1 diffusion（latent concat-conditioning）
+    hf_in_diffusion: True #True
+    # 是否把 HF 注入到 stage-2 refiner（pixel UNet）
+    hf_in_refiner: True #True
+    # ✅ Conditioning 尺度匹配：确保 z_cond 与 z_gt 在同一量级
+    # 这是解决过平滑问题的关键改进
+    enable_scale_matching: True  # 强烈推荐启用
+
+model:
+    ch: 128
+    ch_mult: [1, 2, 4, 4]
+    num_res_blocks: 2
+    dropout: 0.0
+    ema_rate: 0.999
+    ema: True
+    resamp_with_conv: True
+
+diffusion:
+    beta_schedule: linear
+    beta_start: 0.0001
+    beta_end: 0.02
+    num_diffusion_timesteps: 1000
+    prediction_type: v  # v-prediction (SD 2.0+) 或 eps (epsilon-prediction, SD 1.x)
+                       # v-prediction 的优势：数值范围更平衡，后期不会自然塌缩
+    # SNR 加权（min-SNR gamma）：提升低噪声 timestep 的权重，有助于改善过平滑问题
+    use_snr_weighting: True  # 是否启用 SNR 加权
+    snr_gamma: 5.0  # min-SNR gamma 参数，越大越偏向低噪声 timestep（推荐范围：3.0-10.0）
+    # ✅ Latent 域 L1 损失：增强对细节的敏感性，有助于改善过平滑问题
+    latent_l1_weight: 0.1  # L1 损失的权重（相对于 MSE），推荐范围：0.05-0.2
+                           # 0.0=只用MSE（标准LDM），0.1=混合损失（推荐），>0.2=可能训练不稳定
+
+training:
+    # patch_n: 16  # 已废弃：使用整图训练时不再需要此参数
+    batch_size: 1 # 从2提升到4，提高训练稳定性（如果显存足够可以提升到8）
+    n_epochs: 100
+    n_iters: 2000000
+    snapshot_freq: 1000  # model save frequency
+    validation_freq: 10000  # 每5000步验证一次，生成测试图像并计算PSNR
+    resume: './hf_blend'  # path to pretrained model
+    seed: 61  # random seed
+    grad_clip_norm: 1.0  # 梯度裁剪的最大范数（SD 官方实现使用 1.0，防止梯度爆炸）
+
+sampling:
+    batch_size: 1  # 验证/测试时，通常每次处理1张图像（避免生成过多重复图像）
+    sampling_timesteps: 50  # DDIM采样，50步通常能提供更好的细节
+    eta: 0.0  # DDIM采样参数：0.0=完全确定性（推荐，保留更多细节），0.5=平衡，1.0=完全随机（更慢但更多样）
+    # =========================================================
+    # 定位开关：conditioning 敏感性测试（固定同一个 z_init）
+    # =========================================================
+    # True 时，eval/restore 会先自动做一次测试：
+    # - 固定同一个 latent 初始噪声 z_init
+    # - 用两张不同的 x_cond 分别采样
+    # - 保存 out/diff 并打印差异
+    # 用来判断 conditioning 是否真的生效/是否被淹没（常见导致过平滑/纹理损失）
+    condition_sensitivity_test: True
+    # 从验证集中取前 K 张做配对，自动挑差异最大的两张 cond
+    condition_sensitivity_pool: 8
+
+    # =========================================================
+    # Wavelet High-Frequency Projection Guidance (W-HPG)
+    # - 在 latent DDIM 的每步 x0 预测上做：decode -> Haar-DWT -> 只替换/融合高频 -> IDWT -> encode
+    # - 建议仅在最后 K 步启用（低噪声阶段），兼顾速度与稳定性
+    # =========================================================
+    wavelet_guidance:
+        enable: True #True
+        # 仅在最后 K 个采样 step 启用（推荐 3~10；太大容易引入伪纹理/过锐）
+        last_k_steps: 6
+        # 备选触发方式：当 timestep <= t_leq 时启用（若 last_k_steps>0，则优先 last_k_steps）
+        t_leq: null
+        # 高频来源：refiner / cond
+        hf_source: "refiner"
+        # 高频融合系数：0=不注入，1=完全用来源高频
+        hf_blend: 0.5 #1.0 g
+        # 像素域融合：0=不改，1=完全用小波投影结果
+        pixel_blend: 1.0
+        # latent 融合：0=不改，1=完全回写为投影后的 latent
+        latent_blend: 1.0
+        # 只实现 1-level Haar（保持无额外依赖）
+        levels: 1
+        # 降低开销：每 N 步做一次 encode/decode（1=每步；2=隔一步）
+        encode_every: 1
+        # 避免重复计算：若 sampling 中已用了 refiner 做 wavelet 引导，可选择跳过最终 stage2 refiner
+        skip_final_refiner: False
+
+# =========================================================
+# Stage-2 Refiner（像素域，补纹理/锐度）
+# =========================================================
+refiner:
+    base_channels: 64
+    # 单阶段训练：与 diffusion 同时训练（不需要“先训好 stage1 再训 stage2”）
+    joint_train: True #True
+    # refiner 损失是否反传到 diffusion（默认 False 更稳）
+    backprop_to_diffusion: False
+    # 是否启用“频域分支 refiner”（预测/修正 wavelet 高频子带）
+    use_wavelet_branch: True #True
+    # refiner 总损失在总 loss 中的权重
+    loss_weight: 1.0
+    # refiner 的像素域损失项
+    l1_weight: 1.0
+    grad_weight: 0.1
+    # wavelet 高频子带监督权重（LH/HL/HH 的 L1）
+    wavelet_hf_weight: 0.2
+
+optim:
+    weight_decay: 0.000
+    optimizer: "Adam"
+    # ✅ 关键修复：使用标准扩散模型学习率
+    # 对于v-prediction，通常使用1e-4到5e-4之间
+    # 如果损失不下降，可以尝试降低到5e-5
+    lr: 0.0001  # 1e-4是标准学习率，如果损失不下降可以降低到5e-5
+    amsgrad: False
+    eps: 0.00000001
+
+# VAE配置（用于latent空间）
+vae:
+    # SD官方VAE配置
+    sd_official_path: "stabilityai/sd-vae-ft-mse"  # SD官方VAE路径或HuggingFace模型ID
+                                                      # 可选值：
+                                                      # - "stabilityai/sd-vae-ft-mse" (SD 1.5, 推荐，scaling_factor=0.18215)
+                                                      # - "stabilityai/sd-vae-ft-ema" (SD 1.5, EMA版本)
+                                                      # - 本地路径，如: "./sd_vae"
+    scaling_factor: 0.18215  # SD官方VAE的scaling_factor（SD 1.x标准值）
+
+# =========================================================
+# Evaluation
+# =========================================================
+evaluation:
+    # 在 eval_diffusion.py 中计算并打印 PSNR（同时仍保存输出图像）
+    compute_psnr: True
+    # 是否只在 Y 通道计算 PSNR（RGB->Y：BT.601）；默认 False 表示 RGB 全通道
+    psnr_y_channel: False
+    # 是否打印每张图像的 PSNR
+    psnr_print_per_image: True
